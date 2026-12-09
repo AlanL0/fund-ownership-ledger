@@ -3,7 +3,6 @@ package ledger
 import (
 	"errors"
 	"fmt"
-	"maps"
 	"sync"
 	"testing"
 	"time"
@@ -72,8 +71,11 @@ func TestIssue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if own.UnissuedUnits != 400_000 || len(own.Owners) != 1 || own.Owners[0].Units != 600_000 {
+	if own.UnissuedUnits != 400_000 || len(own.Owners) != 1 || own.Owners[0].Units != 600_000 || own.Owners[0].Percent != "60.00" {
 		t.Fatalf("owners: %+v", own)
+	}
+	if own.IssuedPercent != "60.00" {
+		t.Fatalf("issued percent %s", own.IssuedPercent)
 	}
 	checkFund(t, l, fundID)
 }
@@ -95,6 +97,13 @@ func TestTransfer(t *testing.T) {
 	got := ownerUnits(own)
 	if got["Ada"] != 500_000 || got["Cho"] != 100_000 {
 		t.Fatalf("owners: %+v", own.Owners)
+	}
+	pct := map[string]string{}
+	for _, o := range own.Owners {
+		pct[o.Name] = o.Percent
+	}
+	if pct["Ada"] != "50.00" || pct["Cho"] != "10.00" {
+		t.Fatalf("owner percent: %+v", own.Owners)
 	}
 	checkFund(t, l, fundID)
 }
@@ -706,10 +715,283 @@ func TestReadersDuringWrites(t *testing.T) {
 	checkFund(t, l, f.ID)
 }
 
+func TestRejectedKeyCanBeReused(t *testing.T) {
+	l := newAt(t, "2026-01-01T00:00:00Z")
+	fundID, ada, ben, _ := fundWith(t, l, 10)
+	baseline := takeSnap(l, fundID)
+
+	_, _, err := l.Transfer(TransferCmd{
+		FundID: fundID, FromInvestorID: ada, ToInvestorID: ben, Units: 11,
+		Effective: "2026-01-01T00:00:00Z", IdempotencyKey: "move", Actor: "ops",
+	})
+	if !errors.Is(err, domain.ErrInsufficientUnits) {
+		t.Fatalf("overdraft: %v", err)
+	}
+	if got := takeSnap(l, fundID); !sameSnap(baseline, got) {
+		t.Fatal("rejected transfer was stored")
+	}
+
+	moved, replay, err := l.Transfer(TransferCmd{
+		FundID: fundID, FromInvestorID: ada, ToInvestorID: ben, Units: 1,
+		Effective: "2026-01-01T00:00:00Z", IdempotencyKey: "move", Actor: "ops",
+	})
+	if err != nil || replay {
+		t.Fatalf("corrected transfer: replay=%v err=%v", replay, err)
+	}
+	again, replay, err := l.Transfer(TransferCmd{
+		FundID: fundID, FromInvestorID: ada, ToInvestorID: ben, Units: 1,
+		Effective: "2026-01-01T00:00:00Z", IdempotencyKey: "move", Actor: "ops",
+	})
+	if err != nil || !replay || again.ID != moved.ID {
+		t.Fatalf("retry after correction: replay=%v err=%v", replay, err)
+	}
+
+	_, _, err = l.Issue(IssueCmd{
+		FundID: fundID, InvestorID: ada, Units: 1_000_000,
+		Effective: "2026-01-01T00:00:00Z", IdempotencyKey: "buy", Actor: "ops",
+	})
+	if !errors.Is(err, domain.ErrInsufficientUnits) {
+		t.Fatalf("over-issue: %v", err)
+	}
+	issued, replay, err := l.Issue(IssueCmd{
+		FundID: fundID, InvestorID: ada, Units: 5,
+		Effective: "2026-01-01T00:00:00Z", IdempotencyKey: "buy", Actor: "ops",
+	})
+	if err != nil || replay {
+		t.Fatalf("corrected issue: replay=%v err=%v", replay, err)
+	}
+	reqs, err := l.Requests(fundID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed issue, the corrected transfer, and the corrected issue.
+	if len(reqs) != 3 {
+		t.Fatalf("requests = %d, want 3", len(reqs))
+	}
+	own := ownerUnits(mustOwners(t, l, fundID, ""))
+	if own["Ada"] != 14 || own["Ben"] != 1 || issued.Seq == 0 {
+		t.Fatalf("owners %v seq %d", own, issued.Seq)
+	}
+	checkFund(t, l, fundID)
+}
+
+func TestReversalAndBackdatedIssueRejectNegativeHistory(t *testing.T) {
+	l := newAt(t, "2026-01-01T00:00:00Z")
+	fundID, ada, bobID, _ := fundWith(t, l, 0)
+	bob := bobID
+	august, _, err := l.Issue(IssueCmd{
+		FundID: fundID, InvestorID: ada, Units: 10,
+		Effective: "2024-08-01", IdempotencyKey: "aug", Actor: "ops",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := l.Issue(IssueCmd{
+		FundID: fundID, InvestorID: ada, Units: 10,
+		Effective: "2024-01-01", IdempotencyKey: "jan", Actor: "ops",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := l.Transfer(TransferCmd{
+		FundID: fundID, FromInvestorID: ada, ToInvestorID: bob, Units: 10,
+		Effective: "2024-06-01", IdempotencyKey: "to-bob", Actor: "ops",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Ada holds 10 today, all of it from August. Undoing that issue in July
+	// removes the units before they exist.
+	if got := ownerUnits(mustOwners(t, l, fundID, "")); got["Ada"] != 10 {
+		t.Fatalf("precondition ada=%d", got["Ada"])
+	}
+	baseline := takeSnap(l, fundID)
+	_, _, err = l.Reverse(ReverseCmd{
+		EntryID: august.ID, Effective: "2024-07-01", IdempotencyKey: "undo-aug", Actor: "ops",
+	})
+	if !errors.Is(err, domain.ErrNegativeHistory) {
+		t.Fatalf("reversal: %v", err)
+	}
+	if got := takeSnap(l, fundID); !sameSnap(baseline, got) {
+		t.Fatal("rejected reversal was stored")
+	}
+
+	small, err := l.CreateFund("Treasury Window", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, _, err := l.Issue(IssueCmd{
+		FundID: small.ID, InvestorID: ada, Units: 20,
+		Effective: "2024-01-01", IdempotencyKey: "fill", Actor: "ops",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := l.Reverse(ReverseCmd{
+		EntryID: full.ID, Effective: "2024-06-01", IdempotencyKey: "restore", Actor: "ops",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := l.Owners(small.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.UnissuedUnits != 20 {
+		t.Fatalf("treasury is %d, want 20", cur.UnissuedUnits)
+	}
+	smallBase := takeSnap(l, small.ID)
+	_, _, err = l.Issue(IssueCmd{
+		FundID: small.ID, InvestorID: bob, Units: 1,
+		Effective: "2024-03-01", IdempotencyKey: "early", Actor: "ops",
+	})
+	if !errors.Is(err, domain.ErrNegativeHistory) {
+		t.Fatalf("backdated issue: %v", err)
+	}
+	if got := takeSnap(l, small.ID); !sameSnap(smallBase, got) {
+		t.Fatal("rejected issue was stored")
+	}
+}
+
+func TestIdempotencyIdentity(t *testing.T) {
+	l := newAt(t, "2026-01-01T00:00:00Z")
+	fundID, ada, ben, _ := fundWith(t, l, 0)
+	second, err := l.CreateFund("Second Collective", 1_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _, err := l.Issue(IssueCmd{
+		FundID: fundID, InvestorID: ada, Units: 10, Memo: "note",
+		Effective: "2024-03-01", IdempotencyKey: "shared", Actor: "ops",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, err := l.Issue(IssueCmd{
+		FundID: second.ID, InvestorID: ada, Units: 10, Memo: "note",
+		Effective: "2024-03-01", IdempotencyKey: "shared", Actor: "ops",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.ID == other.ID || first.Seq != 1 || other.Seq != 1 {
+		t.Fatalf("same key on two funds: %+v %+v", first, other)
+	}
+
+	baseline := takeSnap(l, fundID)
+	_, _, err = l.Issue(IssueCmd{
+		FundID: fundID, InvestorID: ada, Units: 10, Memo: "other",
+		Effective: "2024-03-01", IdempotencyKey: "shared", Actor: "ops",
+	})
+	if !errors.Is(err, domain.ErrIdempotencyConflict) {
+		t.Fatalf("memo change: %v", err)
+	}
+	_, _, err = l.Issue(IssueCmd{
+		FundID: fundID, InvestorID: ben, Units: 10, Memo: "note",
+		Effective: "2024-03-01", IdempotencyKey: "shared", Actor: "ops",
+	})
+	if !errors.Is(err, domain.ErrIdempotencyConflict) {
+		t.Fatalf("different investor: %v", err)
+	}
+	_, _, err = l.Issue(IssueCmd{
+		FundID: fundID, InvestorID: ada, Units: 10, Memo: "note ",
+		Effective: "2024-03-01", IdempotencyKey: "shared", Actor: "ops",
+	})
+	if !errors.Is(err, domain.ErrIdempotencyConflict) {
+		t.Fatalf("memo space: %v", err)
+	}
+	if got := takeSnap(l, fundID); !sameSnap(baseline, got) {
+		t.Fatal("conflict wrote a second entry")
+	}
+
+	replayed, replay, err := l.Issue(IssueCmd{
+		FundID: fundID, InvestorID: ada, Units: 10, Memo: "note",
+		Effective: "2024-03-01", IdempotencyKey: "shared", Actor: "  ops  ",
+	})
+	if err != nil || !replay || replayed.ID != first.ID {
+		t.Fatalf("trimmed actor: replay=%v err=%v id %s want %s", replay, err, replayed.ID, first.ID)
+	}
+	checkFund(t, l, fundID)
+	checkFund(t, l, second.ID)
+}
+
+func TestTransactionsNamesAndTimes(t *testing.T) {
+	l := newAt(t, "2026-06-01T12:00:00Z")
+	fundID, ada, _, cho := fundWith(t, l, 0)
+	empty, err := l.CreateFund("Empty Collective", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	none, err := l.Transactions(empty.ID)
+	if err != nil || len(none) != 0 {
+		t.Fatalf("empty fund: len %d err %v", len(none), err)
+	}
+	if _, err := l.Transactions("missing"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("missing fund: %v", err)
+	}
+
+	issued, _, err := l.Issue(IssueCmd{
+		FundID: fundID, InvestorID: ada, Units: 10,
+		Effective: "2024-03-01", IdempotencyKey: "buy", Actor: "ops", Memo: "close",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved, _, err := l.Transfer(TransferCmd{
+		FundID: fundID, FromInvestorID: ada, ToInvestorID: cho, Units: 4,
+		Effective: "2024-06-15T14:30:05Z", IdempotencyKey: "move", Actor: "ops",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	undone, _, err := l.Reverse(ReverseCmd{
+		EntryID: moved.ID, Effective: "2024-06-16", IdempotencyKey: "undo", Actor: "ops",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := l.Transfer(TransferCmd{
+		FundID: fundID, FromInvestorID: ada, ToInvestorID: cho, Units: 100,
+		Effective: "2024-06-16", IdempotencyKey: "too-many", Actor: "ops",
+	}); !errors.Is(err, domain.ErrInsufficientUnits) {
+		t.Fatalf("overdraft: %v", err)
+	}
+
+	rows, err := l.Transactions(fundID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("rejected transfer was stored: %+v", rows)
+	}
+	want := []Transaction{
+		{
+			Seq: 1, EntryID: issued.ID, Kind: kindIssue, Units: 10,
+			FromID: domain.TreasuryID, FromName: "treasury", ToID: ada, ToName: "Ada",
+			EffectiveAt: "2024-03-01", EffectivePrecision: domain.PrecisionDay,
+			RecordedAt: "2026-06-01T12:00:00Z", Actor: "ops", Memo: "close",
+		},
+		{
+			Seq: 2, EntryID: moved.ID, Kind: kindTransfer, Units: 4,
+			FromID: ada, FromName: "Ada", ToID: cho, ToName: "Cho",
+			EffectiveAt: "2024-06-15T14:30:05Z", EffectivePrecision: domain.PrecisionSecond,
+			RecordedAt: "2026-06-01T12:00:00Z", Actor: "ops",
+		},
+		{
+			Seq: 3, EntryID: undone.ID, Kind: kindReversal, Units: 4,
+			FromID: cho, FromName: "Cho", ToID: ada, ToName: "Ada",
+			EffectiveAt: "2024-06-16", EffectivePrecision: domain.PrecisionDay,
+			RecordedAt: "2026-06-01T12:00:00Z", Actor: "ops",
+			ReversesEntryID: moved.ID, ReversesSeq: 2,
+		},
+	}
+	for i := range want {
+		if rows[i] != want[i] {
+			t.Fatalf("row %d:\n got %+v\nwant %+v", i, rows[i], want[i])
+		}
+	}
+}
+
 type snap struct {
 	entries  int
 	requests int
-	pos      map[string]int64
 }
 
 func takeSnap(l *Ledger, fundID string) snap {
@@ -721,11 +1003,11 @@ func takeSnap(l *Ledger, fundID string) snap {
 			n++
 		}
 	}
-	return snap{entries: len(l.entries[fundID]), requests: n, pos: maps.Clone(l.positions[fundID])}
+	return snap{entries: len(l.entries[fundID]), requests: n}
 }
 
 func sameSnap(a, b snap) bool {
-	return a.entries == b.entries && a.requests == b.requests && maps.Equal(a.pos, b.pos)
+	return a.entries == b.entries && a.requests == b.requests
 }
 
 func checkFund(t *testing.T, l *Ledger, fundID string) {
@@ -739,9 +1021,6 @@ func checkFund(t *testing.T, l *Ledger, fundID string) {
 	got, err := l.fold(f, nil, nil)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if !maps.Equal(got, l.positions[fundID]) {
-		t.Fatalf("positions drifted\nstored %v\nfold   %v", l.positions[fundID], got)
 	}
 	var sum int64
 	for _, units := range got {
@@ -769,6 +1048,25 @@ func checkFund(t *testing.T, l *Ledger, fundID string) {
 		}
 		if i > 0 && e.recorded.Before(entries[i-1].recorded) {
 			t.Fatal("recorded_at moved backward")
+		}
+	}
+}
+
+func TestIssuedPercent(t *testing.T) {
+	cases := []struct {
+		issued, authorized int64
+		want               string
+	}{
+		{0, 1_000_000, "0.00"},
+		{600_000, 1_000_000, "60.00"},
+		{220_000, 250_000, "88.00"},
+		{1, 3, "33.33"},
+		{2, 3, "66.67"},
+		{1, 1, "100.00"},
+	}
+	for _, tc := range cases {
+		if got := issuedPercent(tc.issued, tc.authorized); got != tc.want {
+			t.Fatalf("%d/%d = %s, want %s", tc.issued, tc.authorized, got, tc.want)
 		}
 	}
 }

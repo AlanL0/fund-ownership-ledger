@@ -23,6 +23,7 @@ func Handler(l *ledger.Ledger) http.Handler {
 	mux.HandleFunc("POST /entries/{entryID}/reversals", s.reverse)
 	mux.HandleFunc("GET /funds/{fundID}/owners", s.owners)
 	mux.HandleFunc("GET /funds/{fundID}/history", s.history)
+	mux.HandleFunc("GET /funds/{fundID}/transactions", s.transactions)
 	mux.HandleFunc("GET /funds/{fundID}/requests", s.requests)
 	return mux
 }
@@ -163,6 +164,15 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"entries": hist})
+}
+
+func (s *server) transactions(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.ledger.Transactions(r.PathValue("fundID"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"transactions": rows})
 }
 
 func (s *server) requests(w http.ResponseWriter, r *http.Request) {

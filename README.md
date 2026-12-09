@@ -37,28 +37,28 @@ With the server already running:
 ## How a write moves
 
 ```mermaid
-flowchart LR
+graph LR
   Client["Client or smoke.sh"] --> API["HTTP"]
   API --> Lock["One mutex"]
-  Lock --> Check["Key, balances, time"]
-  Check -->|reject| NoWrite["Return, append nothing"]
-  Check -->|accept| Append["Append request, entry, two postings"]
-  Append --> Positions["Update the two balances"]
+  Lock --> Check["Key then balances then time"]
+  Check -->|reject| NoWrite["Return and append nothing"]
+  Check -->|accept| Append["Append the request and the entry"]
+  Append --> Read["Fold the journal for balances"]
 ```
 
 ```mermaid
-flowchart TB
-  Fund["Fund: name, authorized units"] --> Treasury["Treasury balance"]
-  Fund --> Journal["Journal: entries and postings, append only"]
-  Journal --> RequestLog["Request log: key, hash, seq, recorded_at"]
-  Journal --> Owners["Investor positions"]
+graph TB
+  Fund["Fund name and authorized units"] --> Treasury["Treasury holds unissued units"]
+  Fund --> Journal["Append-only journal of entries"]
+  Journal --> RequestLog["Request log of key hash seq and recorded time"]
+  Journal --> Owners["Investor balances folded from the journal"]
 ```
 
 ```mermaid
-flowchart LR
-  Effective["effective_at: date or second, from the client"] --> Entry["Entry seq N"]
-  Recorded["recorded_at: second, set under the lock"] --> Entry
-  Entry --> Order["Same second: seq decides the order"]
+graph LR
+  Effective["Effective time from the client as a date or a second"] --> Entry["Entry and its seq"]
+  Recorded["Recorded time set under the lock"] --> Entry
+  Entry --> Order["The same second is ordered by seq"]
 ```
 
 Treasury is where unissued units sit. It is not an owner. A date means the start of that UTC day. A timestamp is that UTC second. `seq` is the order the ledger accepted commands for that fund.

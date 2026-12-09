@@ -13,7 +13,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"maps"
+	"math/bits"
 	"sort"
 	"strings"
 	"sync"
@@ -41,7 +41,6 @@ type Ledger struct {
 
 	funds     map[string]fund
 	investors map[string]investor
-	positions map[string]map[string]int64
 	entries   map[string][]entry
 	index     map[string]loc
 	requests  map[string]request
@@ -127,6 +126,28 @@ type Entry struct {
 	Postings           []Posting `json:"postings"`
 }
 
+// Transaction is one accepted entry, named for a person reading the fund.
+// From is the account whose units decreased. To is the account that received them.
+// The list is acceptance order. EffectiveAt is when ownership changes.
+// RecordedAt is when the ledger accepted the entry.
+type Transaction struct {
+	Seq                int64  `json:"seq"`
+	EntryID            string `json:"entry_id"`
+	Kind               string `json:"kind"`
+	Units              int64  `json:"units"`
+	FromID             string `json:"from_id"`
+	FromName           string `json:"from_name"`
+	ToID               string `json:"to_id"`
+	ToName             string `json:"to_name"`
+	EffectiveAt        string `json:"effective_at"`
+	EffectivePrecision string `json:"effective_precision"`
+	RecordedAt         string `json:"recorded_at"`
+	Actor              string `json:"actor"`
+	Memo               string `json:"memo,omitempty"`
+	ReversesEntryID    string `json:"reverses_entry_id,omitempty"`
+	ReversesSeq        int64  `json:"reverses_seq,omitempty"`
+}
+
 // Request is one accepted command, in acceptance order.
 type Request struct {
 	IdempotencyKey string `json:"idempotency_key"`
@@ -137,10 +158,12 @@ type Request struct {
 }
 
 // Owner is an investor with a positive balance.
+// Percent is that investor's units divided by the fund's authorized units.
 type Owner struct {
 	InvestorID string `json:"investor_id"`
 	Name       string `json:"name"`
 	Units      int64  `json:"units"`
+	Percent    string `json:"percent"`
 }
 
 // Ownership is who holds the issued units at a moment.
@@ -151,6 +174,7 @@ type Ownership struct {
 	AuthorizedUnits int64   `json:"authorized_units"`
 	IssuedUnits     int64   `json:"issued_units"`
 	UnissuedUnits   int64   `json:"unissued_units"`
+	IssuedPercent   string  `json:"issued_percent"`
 	Owners          []Owner `json:"owners"`
 }
 
@@ -197,7 +221,6 @@ func New(now func() time.Time) *Ledger {
 		newID:     randomID,
 		funds:     map[string]fund{},
 		investors: map[string]investor{},
-		positions: map[string]map[string]int64{},
 		entries:   map[string][]entry{},
 		index:     map[string]loc{},
 		requests:  map[string]request{},
@@ -220,7 +243,6 @@ func (l *Ledger) CreateFund(name string, authorized int64) (Fund, error) {
 	}
 	id := l.newID()
 	l.funds[id] = fund{id: id, name: name, authorized: authorized}
-	l.positions[id] = map[string]int64{domain.TreasuryID: authorized}
 	l.entries[id] = nil
 	return Fund{ID: id, Name: name, AuthorizedUnits: authorized}, nil
 }
@@ -345,8 +367,9 @@ func (l *Ledger) Reverse(cmd ReverseCmd) (Entry, bool, error) {
 	return view, replay, nil
 }
 
-// Owners reports investor balances. asOf nil means the current positions.
+// Owners folds the journal. asOf nil includes every accepted entry.
 // A date or a second includes entries whose effective instant is at or before it.
+// IssuedPercent is issued/authorized, two decimal places, half up.
 func (l *Ledger) Owners(fundID string, asOf *domain.Effective) (Ownership, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -354,32 +377,36 @@ func (l *Ledger) Owners(fundID string, asOf *domain.Effective) (Ownership, error
 	if !ok {
 		return Ownership{}, domain.ErrNotFound
 	}
-	var bal map[string]int64
 	out := Ownership{
 		FundID:          fundID,
 		AuthorizedUnits: f.authorized,
 		Scope:           "current",
 	}
-	if asOf == nil {
-		bal = maps.Clone(l.positions[fundID])
-	} else {
-		folded, err := l.fold(f, nil, &asOf.At)
-		if err != nil {
-			return Ownership{}, err
-		}
-		bal = folded
+	var until *time.Time
+	if asOf != nil {
+		until = &asOf.At
 		out.Scope = "as_of"
 		out.AsOf = asOf.Canon
+	}
+	bal, err := l.fold(f, nil, until)
+	if err != nil {
+		return Ownership{}, err
 	}
 	unissued := bal[domain.TreasuryID]
 	out.UnissuedUnits = unissued
 	out.IssuedUnits = f.authorized - unissued
+	out.IssuedPercent = issuedPercent(out.IssuedUnits, f.authorized)
 	for id, inv := range l.investors {
 		units := bal[id]
 		if units <= 0 {
 			continue
 		}
-		out.Owners = append(out.Owners, Owner{InvestorID: id, Name: inv.name, Units: units})
+		out.Owners = append(out.Owners, Owner{
+			InvestorID: id,
+			Name:       inv.name,
+			Units:      units,
+			Percent:    issuedPercent(units, f.authorized),
+		})
 	}
 	sort.Slice(out.Owners, func(i, j int) bool {
 		if out.Owners[i].Name != out.Owners[j].Name {
@@ -406,6 +433,56 @@ func (l *Ledger) History(fundID string) ([]Entry, error) {
 		out[i] = e.view()
 	}
 	return out, nil
+}
+
+// Transactions returns the same entries as History, with investor names and both times.
+func (l *Ledger) Transactions(fundID string) ([]Transaction, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.funds[fundID]; !ok {
+		return nil, domain.ErrNotFound
+	}
+	src := l.entries[fundID]
+	out := make([]Transaction, len(src))
+	for i, e := range src {
+		from, to := e.postings[0], e.postings[1]
+		if from.units > 0 {
+			from, to = to, from
+		}
+		tx := Transaction{
+			Seq:                e.seq,
+			EntryID:            e.id,
+			Kind:               e.kind,
+			Units:              to.units,
+			FromID:             from.account,
+			FromName:           l.partyName(from.account),
+			ToID:               to.account,
+			ToName:             l.partyName(to.account),
+			EffectiveAt:        e.effective.Canon,
+			EffectivePrecision: e.effective.Precision,
+			RecordedAt:         formatRecorded(e.recorded),
+			Actor:              e.actor,
+			Memo:               e.memo,
+			ReversesEntryID:    e.reverses,
+		}
+		if e.reverses != "" {
+			if loc, ok := l.index[e.reverses]; ok {
+				tx.ReversesSeq = l.entries[loc.fundID][loc.i].seq
+			}
+		}
+		out[i] = tx
+	}
+	return out, nil
+}
+
+func (l *Ledger) partyName(id string) string {
+	if id == domain.TreasuryID {
+		return domain.TreasuryID
+	}
+	if inv, ok := l.investors[id]; ok {
+		return inv.name
+	}
+	return id
 }
 
 // Requests returns accepted commands in acceptance order.
@@ -454,14 +531,12 @@ func (l *Ledger) commit(f fund, kind, key, hash, actor, memo, reverses string, e
 		reverses:  reverses,
 		postings:  posts,
 	}
-	next, err := l.fold(f, &e, nil)
-	if err != nil {
+	if _, err := l.fold(f, &e, nil); err != nil {
 		return Entry{}, false, err
 	}
 	l.entries[f.id] = append(l.entries[f.id], e)
 	l.index[e.id] = loc{fundID: f.id, i: len(l.entries[f.id]) - 1}
 	l.requests[reqKey(f.id, key)] = request{fundID: f.id, key: key, hash: hash, entryID: e.id}
-	l.positions[f.id] = next
 	l.nextSeq[f.id] = seq
 	l.lastRec[f.id] = recorded
 	return e.view(), false, nil
@@ -593,6 +668,24 @@ func requestHash(parts ...string) string {
 
 func formatRecorded(t time.Time) string {
 	return t.UTC().Format("2006-01-02T15:04:05Z")
+}
+
+// issuedPercent is issued/authorized as a percentage with two decimal places.
+// Half rounds away from zero. The units stay integers; the scale is 10,000.
+func issuedPercent(issued, authorized int64) string {
+	if authorized <= 0 || issued <= 0 {
+		return "0.00"
+	}
+	if issued >= authorized {
+		return "100.00"
+	}
+	const scale = 10000
+	hi, lo := bits.Mul64(uint64(issued), scale)
+	lo, carry := bits.Add64(lo, uint64(authorized)/2, 0)
+	hi, _ = bits.Add64(hi, 0, carry)
+	quo, _ := bits.Div64(hi, lo, uint64(authorized))
+	bps := int64(quo)
+	return fmt.Sprintf("%d.%02d", bps/100, bps%100)
 }
 
 func itoa(n int64) string {

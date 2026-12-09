@@ -69,6 +69,26 @@ func TestIssueRetryAndOverdraft(t *testing.T) {
 		t.Fatalf("history len %d", len(journal.Entries))
 	}
 
+	tx := get(t, h, "/funds/"+created.ID+"/transactions")
+	var timeline struct {
+		Transactions []struct {
+			Kind      string `json:"kind"`
+			Units     int64  `json:"units"`
+			FromName  string `json:"from_name"`
+			ToName    string `json:"to_name"`
+			Effective string `json:"effective_at"`
+			Recorded  string `json:"recorded_at"`
+		} `json:"transactions"`
+	}
+	decode(t, tx, &timeline)
+	if len(timeline.Transactions) != 1 {
+		t.Fatalf("transactions: %+v", timeline.Transactions)
+	}
+	got := timeline.Transactions[0]
+	if got.Kind != "issue" || got.Units != 100 || got.FromName != "treasury" || got.ToName != "Ada" || got.Effective != "2024-03-01" || got.Recorded != "2026-01-01T00:00:00Z" {
+		t.Fatalf("transaction: %+v", got)
+	}
+
 	over := postJSON(t, h, "/funds/"+created.ID+"/issues", "too-many", map[string]any{
 		"investor_id": ada.ID, "units": 901, "effective": "2024-03-02", "actor": "ops",
 	})
@@ -84,6 +104,18 @@ func TestIssueRetryAndOverdraft(t *testing.T) {
 	missing := postJSON(t, h, "/funds/"+created.ID+"/issues", "", body)
 	if missing.Code != http.StatusBadRequest {
 		t.Fatalf("missing key: %d %s", missing.Code, missing.Body)
+	}
+
+	clash := postJSON(t, h, "/funds/"+created.ID+"/issues", "issue-ada", map[string]any{
+		"investor_id": ada.ID, "units": 50, "effective": "2024-03-01", "actor": "ops",
+	})
+	if clash.Code != http.StatusConflict || !bytes.Contains(clash.Body, []byte(`"idempotency_conflict"`)) {
+		t.Fatalf("conflict: %d %s", clash.Code, clash.Body)
+	}
+	hist = get(t, h, "/funds/"+created.ID+"/history")
+	decode(t, hist, &journal)
+	if len(journal.Entries) != 1 {
+		t.Fatalf("conflict wrote history: %d", len(journal.Entries))
 	}
 }
 

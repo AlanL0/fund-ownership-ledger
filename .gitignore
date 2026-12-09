@@ -1,3 +1,4 @@
 /ledgerd
 /bin/
 .DS_Store
+.idea/

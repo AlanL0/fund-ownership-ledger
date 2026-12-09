@@ -2,61 +2,64 @@
 
 ## 1. Interpretation and scope
 
-Augment pools investors into a fund, usually an SPV, whose ownership is a fixed number of units. The startup's cap table shows the vehicle as one holder. The record operations, tax, and regulators use is the one inside the vehicle: which investors hold the units.
+The product answers who owns the fund. Payouts, tax documents, and regulatory reports depend on that answer. I read "trust how it got there" as three rules. History is never edited. Every change keeps its evidence. An earlier effective date is not the day the entry was booked.
 
-This service is that register. It creates a fund, registers investors, issues units from the fund, transfers units between investors, reverses a posted entry, and reads ownership now or at an earlier effective time. It also returns the journal and the log of accepted requests.
+Built: a fund with a fixed number of units, investors, issuance, transfer, and reversal. Ownership can be read now, on a civil date, or at a UTC second. The journal is append-only. A named transaction list says who moved units, when it took effect, and when it was recorded. Repeating an accepted command does not move units twice.
 
-Cash, capital calls, fees, carry, distributions, and K-1 math are out. They need this timeline and they are a different ledger. So are the portfolio company's cap table, KYC, documents, manager approval, a second unit class, fractional units, authentication, a UI, and any database. The assignment allows in-memory storage and does not ask for a database or a deployment. The process is the system of record until it stops.
+Left out, and why:
 
-A partnership has to know when an interest changed, not only who holds it at year end. Under Treas. Reg. § 1.706-4 the default is to close the books when an interest changes, and a transfer can be booked after it became effective. Each entry keeps an effective time and a recorded time.
+- Database, login, and UI. The assignment does not expect them. The record lives in memory and dies with the process.
+- Prices and payments. They explain money. They do not decide who holds the units.
+- Approvals, restrictions, and eligibility. Those decide whether a transfer may happen. This ledger records a transfer that did.
+- Changing the authorized supply after opening. The context is a fixed number of units.
+- Asking what the books showed on the day an entry was recorded. Each entry stores that time. Ownership is asked by effective time only.
 
 ## 2. Data model and invariants
 
-A fund starts with its whole supply in a treasury account. Treasury is not an investor. An issue, a transfer, and a reversal are the same shape: one journal entry, two postings, quantities sum to zero. An issue debits treasury. A transfer moves units between investors. A reversal appends the opposite postings and points at the original. The original is not edited. An entry can be reversed once. A reversal cannot be reversed.
+A fund has a name, a fixed total, and an append-only journal. Investors are global. A name is trimmed and not unique, so the same name twice is two investors. Creating a fund or an investor is not a journal entry and is not idempotent. A retried create is a second record.
 
-Units are `int64`. There are no floats. Current positions are the fold of every posting, plus opening treasury. "As of T" uses only entries whose effective instant is at or before T. A date means the start of that UTC day. A timestamp means that UTC second. Sub-second input is rejected.
+Unissued units sit in treasury. Treasury is not an investor. An issue moves units from treasury to an investor. A transfer is between investors and cannot touch treasury. A reversal appends the opposite postings and points at the original, which stays. An entry can be reversed once. A reversal cannot. Units return to treasury only by reversing a whole entry.
 
-`recorded_at` is the UTC second the ledger accepted the command, taken under the lock. It does not move backward if the clock steps back. `seq` starts at 1 per fund and increases by one per accepted command. Two entries can share a recorded second. `seq` is the order. Ownership sorts by effective instant, then `seq`.
+Every entry is two postings that sum to zero. Units are integers. Effective time is a civil date, the start of that UTC day, or an exact UTC second. Offsets and fractional seconds are rejected. It may precede the fund. It may not fall after the recorded time. Recorded time is the UTC second of acceptance and does not move backward. Sequence numbers start at 1 per fund and do not skip. That is acceptance order. Ownership order is effective time, then sequence number.
 
-The request log stores the idempotency key, a hash of the body, `seq`, `recorded_at`, and the entry id. The same key and body return the original entry. The same key and a different body is rejected. A failed command stores nothing.
+Balances are not stored. A read folds the journal. Owners are investors with a positive balance, sorted by name. A zero row is omitted. Each percentage is that investor's units over the authorized total, two decimals, halves rounded up. It is not a share of units outstanding. Raw history uses account ids. The transaction list names the investors.
 
-After every call:
+These always hold:
 
-1. An entry's two postings sum to zero, and the amount is positive.
-2. At every effective instant, balances sum to the authorized units, treasury included.
-3. No balance is negative at any effective instant, including between entries already stored.
-4. Entries and accepted requests are append-only.
-5. One successful key produces one entry, however many times it arrives.
-6. A refusal leaves the journal, the request log, and the positions unchanged.
-7. `seq` has no gaps, and `recorded_at` does not decrease along it.
-8. A transfer cannot touch treasury. An issue credits a registered investor.
-
-One mutex covers every read and every write. The check and the append finish before the lock is released.
+1. Investor balances plus unissued units equal the authorized total. Both sides of an entry are written together, or not at all.
+2. No balance goes negative in effective order. A shortfall before the latest effective time is `negative_history`. Any other shortfall, including two events in the same second, is `insufficient_units`. A refusal appends nothing.
+3. History only grows. A mistake is a new reversal linked to the entry it cancels.
+4. One accepted request is one entry. The key is per fund and is shared by issue, transfer, and reversal. The same key and command return the original entry. A different command on that key is `idempotency_conflict`. A rejected command does not keep the key. The same key on two funds is two entries.
 
 ## 3. Key decisions
 
-**Memory, not a database.** The assignment allows it and does not ask for durability. The mutex makes the append atomic. The journal is a slice that only grows. A restart loses the record. A durable version would append these same entries and rebuild positions. It would not need a new shape of entry.
+**Memory, not a database.** The assignment allows this and does not ask for durability. One process mutex makes the append atomic. A restart loses the record. The alternative was SQLite. I rejected it. A database was not expected, and the entry shape would not have changed. A durable version appends these same entries and folds them again.
 
-**Treasury, not a mutable cap table and not mint-on-issue.** A balance updated in place can drift from the story of how it got there. Minting on subscription makes issuance a different conservation rule from transfer. With treasury, units are neither created nor destroyed after the fund exists. Unissued supply is a real balance and is reported separately, not as an owner.
+**One mutex, and idempotency stored only on success.** Per-account locks can deadlock, and the order then depends on which account was locked first. One lock caps throughput and makes the sequence number the order. The key is claimed in that locked section only after the command is accepted. Stripe stores the error and returns it on retry. I do not. A wrong amount must not pin the key. Identity is the canonical fields, not the raw JSON. Extra spaces on the actor still match. Extra spaces on the memo do not.
 
-**One mutex, and idempotency stored only on success.** Per-account locks can deadlock, and the order then depends on which account was locked first. One lock is a throughput ceiling and a simple proof that `seq` is the order. The key is checked in that same section, before the append. Failures are not stored, so a wrong amount does not pin that key to the error. Concurrent retries of one success key serialize. One append wins.
+**Two times, not one.** One timestamp is simpler, but a transfer signed on 31 March and entered on 4 April would name the wrong quarter-end owner. The client supplies the effective time. The server supplies the recorded time. A backdated entry is checked through the whole effective order, because today's balance can look fine while an earlier day goes negative.
 
-**A date or a second, plus `recorded_at` and `seq`.** Nanoseconds from the wall clock pretend to an order the business did not give, and two commits can still share a timestamp. A civil date stays a date. The clock says when the command was accepted. It is not the sequence.
+**Fold on every read.** The alternative was a stored balance map, updated on each write. A stored map can drift from the journal. Folding on read cannot. Every ownership read replays that fund's history.
 
 ## 4. Verification
 
-`go test -race ./...` exits 0, including the concurrent tests.
+`go test -race ./...` exits 0. It covers a successful issue, transfer, and reversal, with both postings checked. Refusals do not write, and the invalid commands are sent twice: a second reversal, reversing a reversal, an overdraft, a future time, a fractional second, and the same key with a different body. Retries return the original entry. A rejected key can be reused. The same key on two funds is two entries. Thirty-two goroutines issue once. Twenty cannot overdraw the same 10 units. One recorded second is ordered by sequence number, and a backward clock does not move it. A July transfer and a backdated reversal are refused when an earlier day would go negative, even though today's balance would allow them. Northwind is asserted, including Cho at 14:30:05 on 15 June 2024 and the next day's reversal leaving that second in place. Readers run during writes. Folds sum to the authorized total. Percentages 60.00 and 33.33 are checked.
 
-Each of issue, transfer, and reversal has a success test on both postings. A second reversal writes nothing, and so does reversing a reversal. Invalid commands, including an overdraft, a future time, a fractional second, and the same key with a different body, are sent twice and leave counts and balances unchanged. Retries of each command return the original entry. Thirty-two goroutines with one issue key produce one entry. Twenty goroutines transferring the same 10 units produce one success. A frozen clock shares `recorded_at` across two entries, and history follows `seq`. A clock step backward does not move `recorded_at`. A July debit that today's balance would allow is refused, because a June transfer already spent the earlier units. The README walkthrough is asserted: the start of 15 June 2024 still shows Ada at 600,000, 14:30:05 shows Cho at 100,000, and a reversal the next day does not rewrite that second. Readers run during writes. Positions are rebuilt from the journal and compared to the stored map.
-
-`scripts/smoke.sh` repeats that walkthrough against a process that is already listening. I ran it against `go run ./cmd/ledgerd`. It exited 0.
+`scripts/smoke.sh` does not start the server. It walks Northwind, Harbor SPV, and Kiln Collective, prints each investor's percentage after every command, and prints the history. The last run exited 0.
 
 ## 5. AI usage
 
-Grok was used in this session to research SPV ownership records and Go locking practice, and to draft the service, the tests, and this document. The first design used SQLite. That was rejected because the assignment says in-memory storage is fine and no database is expected. The wall clock was not treated as a sufficient order, because two entries can share a recorded second, so `seq` decides. Replace this paragraph with your own account of what you checked by hand before you submit.
+Grok researched SPV records and Go locking, and drafted the service, the tests, and an early version of this document. I wrote the plan from the assignment and corrected it before implementation. The first design used SQLite. I rejected that because in-memory storage is allowed and no database is expected.
+
+The tests were drafted with Grok. I used them to check that each command does what it claims, and that a bad command leaves the journal unchanged. I also corrected the display. The percentage belongs on each investor, as units over the authorized total, not as one figure on the fund.
+
+I rewrote this document. These are the claims I will defend.
 
 ## 6. What comes next
 
-The process stops and the record is gone. That breaks first. The next step is an append-only log of these same entries, replayed into the same positions.
+1. Postgres for the same entries, with the fund row locked and updates and deletes blocked. The balance check still replays effective order.
+2. A verified actor and a second approver. A valid command posts immediately today.
+3. One investor across their funds, and a frozen snapshot for each distribution.
+4. Inheritance, redemption, and unit splits. Specific-unit tax basis is not here.
 
-Fractional units or a second class break the single `int64` balance. "What had we recorded on the day we filed?" needs a query on `recorded_at`, which is stored and not yet a read of its own. Manager approval breaks the rule that a valid transfer posts immediately. The balance check would run at post time. A second process breaks the mutex. Tax basis on specific units breaks the aggregate balance. Cash in these accounts would mix two units of measure, and the conservation check would lie.
+A restart loses everything. That breaks first. Folding the whole history on every read is next, once one fund has many thousands of entries. Raw history names accounts by id, so that list alone does not show the legal name.
